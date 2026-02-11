@@ -43,6 +43,18 @@ Skill генерирует CI/CD конфигурации для GitHub Actions.
 | `.env.example` | ❌ | ✅ | — | — |
 | Код приложения | ❌ | ✅ Java | ✅ Next.js | ✅ Flutter |
 
+### Связи с другими skills
+
+| Skill | Что даёт для cicd-pipelines |
+|-------|---------------------------|
+| **backend-skills** | Dockerfile, docker-compose, .env.example, health path, порт, Flyway миграции |
+| **nextjs-patterns** | Паттерны Next.js App Router, build/test команды |
+| **fsd-flutter** | Flutter build/test команды, Android signing, pubspec.lock |
+| **typescript-conventions** | TypeScript lint/type-check правила для Next.js CI (tsc --noEmit, Biome) |
+| **company-standards** | Naming conventions для secrets (SERVICE_ENV_PURPOSE), Docker standards |
+| **coolify-deployment** | Coolify API URLs, app UUIDs, health check endpoints, deploy паттерны |
+| **security-policies** | Security scanning требования, SAST/SCA policy |
+
 **Правило:** cicd-pipelines генерирует только CI/CD конфигурации. Dockerfile, docker-compose, .env
 создаются стековыми скиллами. Если при генерации CI/CD нет Dockerfile — подсказать пользователю
 использовать соответствующий стековый скилл.
@@ -231,8 +243,11 @@ test ──┘
 | SCA + Container + SBOM | **Trivy** | Уязвимости в зависимостях, образах, filesystem | Каждый PR |
 | SCA (Java deep) | **OWASP Dependency-Check** | Транзитивные зависимости через NVD | Каждый PR (только Java) |
 | SAST | **CodeQL** | Семантические уязвимости в коде | Каждый PR |
-| Secret Detection | **Gitleaks** | Утечки секретов в коде и git history | Каждый PR |
+| Secret Detection | **Gitleaks** (CLI) | Утечки секретов в коде и git history | Каждый PR |
 | SBOM | **Trivy** (cyclonedx) | Состав компонентов | Release (tag v*) |
+
+> **Gitleaks: CLI, не Action!** `gitleaks/gitleaks-action@v2` требует платную лицензию
+> для GitHub Organizations. Используем бесплатный gitleaks CLI напрямую.
 
 ### Trivy Job
 
@@ -241,6 +256,9 @@ trivy-scan:
   name: Trivy Vulnerability Scan
   runs-on: ubuntu-latest
   timeout-minutes: 10
+  permissions:
+    contents: read
+    security-events: write    # ОБЯЗАТЕЛЬНО для upload-sarif (без этого: "Resource not accessible by integration")
   steps:
     - uses: actions/checkout@v4
     - name: Trivy filesystem scan (table — fail/pass)
@@ -283,6 +301,9 @@ trivy-image:
   runs-on: ubuntu-latest
   timeout-minutes: 10
   needs: [build-and-push]
+  permissions:
+    contents: read
+    security-events: write
   steps:
     - uses: actions/checkout@v4
     - name: Scan built image
@@ -325,10 +346,12 @@ CVE-2024-YYYYY
 ✅ Два прохода: table (fail/pass) + SARIF (GitHub Security)
 ✅ SARIF → GitHub Security tab для трендов и аудита
 ✅ severity: CRITICAL,HIGH (не блокировать MEDIUM/LOW)
+✅ permissions: security-events: write (ОБЯЗАТЕЛЬНО для upload-sarif)
 
 ❌ Без --ignore-unfixed (CI будет фейлиться из-за нефиксируемых CVE)
 ❌ Без .trivyignore (alert fatigue → люди начнут игнорировать все alerts)
 ❌ Только SARIF без table (плохо читается в логах)
+❌ Без security-events: write → "Resource not accessible by integration"
 ```
 
 ### OWASP Dependency-Check Job (только Java)
@@ -455,6 +478,9 @@ codeql:
 
 ### Gitleaks Job
 
+> **ВАЖНО:** `gitleaks/gitleaks-action@v2` требует платную лицензию (`GITLEAKS_LICENSE`)
+> для GitHub Organizations. Используем бесплатный gitleaks CLI напрямую.
+
 ```yaml
 gitleaks:
   name: Secret Detection
@@ -464,9 +490,26 @@ gitleaks:
     - uses: actions/checkout@v4
       with:
         fetch-depth: 0
-    - uses: gitleaks/gitleaks-action@v2
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    - name: Install gitleaks
+      run: |
+        set -euo pipefail
+        GITLEAKS_VERSION=$(curl -sf https://api.github.com/repos/gitleaks/gitleaks/releases/latest | jq -r '.tag_name' | sed 's/v//')
+        curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" | tar -xz -C /usr/local/bin gitleaks
+    - name: Run gitleaks
+      run: gitleaks detect --source . --verbose --redact --exit-code 1
+```
+
+### Gitleaks Rules
+
+```
+✅ gitleaks CLI (бесплатный, open-source) вместо gitleaks-action@v2 (платный для org)
+✅ fetch-depth: 0 для проверки всей git history
+✅ --redact для маскировки найденных секретов в логах
+✅ --exit-code 1 для fail при обнаружении секретов
+✅ .gitleaksignore в корне проекта для подавления false positives
+
+❌ gitleaks/gitleaks-action@v2 (требует GITLEAKS_LICENSE для GitHub Organizations)
+❌ fetch-depth: 1 (проверяет только последний коммит, секреты в history пропускаются)
 ```
 
 ### SBOM Generation (при Release)
@@ -867,9 +910,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: gitleaks/gitleaks-action@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install gitleaks
+        run: |
+          set -euo pipefail
+          GITLEAKS_VERSION=$(curl -sf https://api.github.com/repos/gitleaks/gitleaks/releases/latest | jq -r '.tag_name' | sed 's/v//')
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" | tar -xz -C /usr/local/bin gitleaks
+      - name: Run gitleaks
+        run: gitleaks detect --source . --verbose --redact --exit-code 1
 ```
 
 ---
